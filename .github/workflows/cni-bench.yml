@@ -1,0 +1,117 @@
+name: cni-bench
+on:
+  workflow_dispatch:
+    inputs:
+      runs: {description: "Число запусков n", default: "10"}
+      duration: {description: "Длительность iperf3, с", default: "20"}
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {cfg: K0-host,         plugin: host,    kindcfg: default}
+          - {cfg: K1-flannel,      plugin: flannel, kindcfg: base}
+          - {cfg: K2-calico-vxlan, plugin: calico,  kindcfg: base,    enc: VXLAN}
+          - {cfg: K3-calico-bgp,   plugin: calico,  kindcfg: base,    enc: None}
+          - {cfg: K4-cilium-tunnel,plugin: cilium,  kindcfg: base,    mode: tunnel}
+          - {cfg: K5-cilium-native,plugin: cilium,  kindcfg: noproxy, mode: native}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Установить kind и kubectl
+        run: |
+          curl -Lo kind https://github.com/kubernetes-sigs/kind/releases/latest/download/kind-linux-amd64 && chmod +x kind && sudo mv kind /usr/local/bin/
+          sudo apt-get update -qq && sudo apt-get install -y -qq jq
+          kubectl version --client
+      - name: Подготовить ядро (br_netfilter нужен Flannel)
+        run: |
+          sudo modprobe br_netfilter
+          sudo sysctl -w net.bridge.bridge-nf-call-iptables=1 net.bridge.bridge-nf-call-ip6tables=1
+      - name: Создать кластер
+        run: kind create cluster --name cni --config kind/${{ matrix.kindcfg }}.yaml --wait 0s
+      - name: Пометить рабочие узлы
+        run: |
+          W=($(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o name | sort))
+          kubectl label ${W[0]} perf-node=worker1; kubectl label ${W[1]} perf-node=worker2
+      - name: Установить Flannel
+        if: matrix.plugin == 'flannel'
+        run: kubectl apply -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
+      - name: Установить Calico
+        if: matrix.plugin == 'calico'
+        run: |
+          V=v3.33.1
+          kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/$V/manifests/tigera-operator.yaml
+          cat <<EOF | kubectl create -f -
+          apiVersion: operator.tigera.io/v1
+          kind: Installation
+          metadata: {name: default}
+          spec:
+            calicoNetwork:
+              ipPools:
+              - {cidr: 10.244.0.0/16, encapsulation: ${{ matrix.enc }}, natOutgoing: Enabled, nodeSelector: all()}
+          ---
+          apiVersion: operator.tigera.io/v1
+          kind: APIServer
+          metadata: {name: default}
+          spec: {}
+          EOF
+      - name: Дождаться Calico (кратковременный Degraded при старте нормален)
+        if: matrix.plugin == 'calico'
+        run: |
+          kubectl wait --for=condition=Available tigerastatus/calico --timeout=900s || { kubectl get tigerastatus; kubectl get pods -A; exit 1; }
+      - name: Установить Cilium
+        if: matrix.plugin == 'cilium'
+        run: |
+          curl -L https://github.com/cilium/cilium-cli/releases/latest/download/cilium-linux-amd64.tar.gz | sudo tar xz -C /usr/local/bin
+          if [ "${{ matrix.mode }}" = tunnel ]; then
+            cilium install --version 1.20.5 --set ipam.mode=kubernetes --set routingMode=tunnel --set tunnelProtocol=vxlan
+          else
+            H=$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' cni-control-plane)
+            cilium install --version 1.20.5 --set ipam.mode=kubernetes --set routingMode=native \
+              --set ipv4NativeRoutingCIDR=10.244.0.0/16 --set autoDirectNodeRoutes=true \
+              --set kubeProxyReplacement=true --set k8sServiceHost=$H --set k8sServicePort=6443
+          fi
+          cilium status --wait --wait-duration 10m
+      - name: Дождаться узлов и CoreDNS
+        run: |
+          kubectl wait --for=condition=Ready node --all --timeout=600s
+          kubectl -n kube-system rollout status deploy/coredns --timeout=300s
+      - name: Версии и MTU
+        run: |
+          { uname -r; kubectl version; kubectl get pods -A -o jsonpath='{range .items[*]}{.spec.containers[*].image}{"\n"}{end}' | sort -u; \
+            for n in cni-worker cni-worker2; do docker exec $n ip -o link; done; nproc; free -m; } > env-${{ matrix.cfg }}.txt 2>&1 || true
+      - name: Измерения
+        env: {RUNS: "${{ inputs.runs }}", T: "${{ inputs.duration }}", OMIT: "3"}
+        run: |
+          cd bench_dir 2>/dev/null || true
+          if [ "${{ matrix.plugin }}" = host ]; then
+            kubectl apply -f manifests/00-perf-pods.yaml -f manifests/01-perf-hostnet.yaml
+            kubectl -n perf wait --for=condition=Ready pod/host-server pod/host-client --timeout=600s
+            ./run_bench.sh ${{ matrix.cfg }} $RUNS host
+          else
+            kubectl apply -f manifests/00-perf-pods.yaml
+            kubectl -n perf wait --for=condition=Ready pod --all --timeout=600s
+            ./run_bench.sh ${{ matrix.cfg }} $RUNS
+          fi
+      - name: Тесты политик
+        if: matrix.plugin != 'host'
+        run: |
+          export NODE_IP=$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' cni-control-plane)
+          SETTLE=8 ./policy_tests.sh ${{ matrix.cfg }} ${{ matrix.plugin }} || true
+          if [ "${{ matrix.plugin }}" != flannel ]; then ./apply_time.sh | tee results/${{ matrix.cfg }}/apply_time.txt || true; fi
+      - name: Диагностика при ошибке
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide || true
+          kubectl -n kube-system describe pod -l k8s-app=kube-dns | tail -40 || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -40 || true
+          for n in cni-worker cni-control-plane; do echo "== $n"; docker exec $n sh -c 'ls /opt/cni/bin /etc/cni/net.d; ls /proc/sys/net/bridge' || true; done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.cfg }}
+          path: |
+            results/
+            env-*.txt
