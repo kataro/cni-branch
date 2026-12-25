@@ -1,72 +1,3 @@
-name: cni-bench
-on:
-  workflow_dispatch:
-    inputs:
-      runs: {description: "Число запусков n", default: "10"}
-      duration: {description: "Длительность iperf3, с", default: "20"}
-jobs:
-  bench:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 300
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {cfg: K0-host,         plugin: host,    kindcfg: default}
-          - {cfg: K1-flannel,      plugin: flannel, kindcfg: base}
-          - {cfg: K2-calico-vxlan, plugin: calico,  kindcfg: base,    enc: VXLAN}
-          - {cfg: K3-calico-bgp,   plugin: calico,  kindcfg: base,    enc: None}
-          - {cfg: K4-cilium-tunnel,plugin: cilium,  kindcfg: base,    mode: tunnel}
-          - {cfg: K5-cilium-native,plugin: cilium,  kindcfg: noproxy, mode: native}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Установить kind и kubectl
-        run: |
-          curl -Lo kind https://github.com/kubernetes-sigs/kind/releases/latest/download/kind-linux-amd64 && chmod +x kind && sudo mv kind /usr/local/bin/
-          sudo apt-get update -qq && sudo apt-get install -y -qq jq
-          kubectl version --client
-      - name: Подготовить ядро (br_netfilter нужен Flannel)
-        run: |
-          sudo modprobe br_netfilter
-          sudo sysctl -w net.bridge.bridge-nf-call-iptables=1 net.bridge.bridge-nf-call-ip6tables=1
-      - name: Создать кластер
-        run: kind create cluster --name cni --config kind/${{ matrix.kindcfg }}.yaml --wait 0s
-      - name: Пометить рабочие узлы
-        run: |
-          W=($(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o name | sort))
-          kubectl label ${W[0]} perf-node=worker1; kubectl label ${W[1]} perf-node=worker2
-      - name: Установить Flannel
-        if: matrix.plugin == 'flannel'
-        run: kubectl apply -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
-      - name: Установить Calico
-        if: matrix.plugin == 'calico'
-        run: |
-          V=v3.33.1
-          kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/$V/manifests/tigera-operator.yaml
-          cat <<EOF | kubectl create -f -
-          apiVersion: operator.tigera.io/v1
-          kind: Installation
-          metadata: {name: default}
-          spec:
-            calicoNetwork:
-              ipPools:
-              - {cidr: 10.244.0.0/16, encapsulation: ${{ matrix.enc }}, natOutgoing: Enabled, nodeSelector: all()}
-          ---
-          apiVersion: operator.tigera.io/v1
-          kind: APIServer
-          metadata: {name: default}
-          spec: {}
-          EOF
-      - name: Дождаться Calico (кратковременный Degraded при старте нормален)
-        if: matrix.plugin == 'calico'
-        run: |
-          kubectl wait --for=condition=Available tigerastatus/calico --timeout=900s || { kubectl get tigerastatus; kubectl get pods -A; exit 1; }
-      - name: Установить Cilium
-        if: matrix.plugin == 'cilium'
-        run: |
-          curl -L https://github.com/cilium/cilium-cli/releases/latest/download/cilium-linux-amd64.tar.gz | sudo tar xz -C /usr/local/bin
-          if [ "${{ matrix.mode }}" = tunnel ]; then
-            cilium install --version 1.20.5 --set ipam.mode=kubernetes --set routingMode=tunnel --set tunnelProtocol=vxlan
           else
             H=$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' cni-control-plane)
             cilium install --version 1.20.5 --set ipam.mode=kubernetes --set routingMode=native \
@@ -105,6 +36,8 @@ jobs:
         if: failure()
         run: |
           kubectl get pods -A -o wide || true
+          kubectl -n kube-flannel describe daemonset kube-flannel-ds || true
+          kubectl -n kube-flannel logs -l app=flannel --all-containers=true --tail=100 || true
           kubectl -n kube-system describe pod -l k8s-app=kube-dns | tail -40 || true
           kubectl get events -A --sort-by=.lastTimestamp | tail -40 || true
           for n in cni-worker cni-control-plane; do echo "== $n"; docker exec $n sh -c 'ls /opt/cni/bin /etc/cni/net.d; ls /proc/sys/net/bridge' || true; done
