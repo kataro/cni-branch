@@ -46,10 +46,11 @@ jobs:
           done
           CNI_VERSION=v1.6.2
           curl -fsSL "https://github.com/containernetworking/plugins/releases/download/${CNI_VERSION}/cni-plugins-linux-amd64-${CNI_VERSION}.tgz" -o /tmp/cni-plugins.tgz
+          test -s /tmp/cni-plugins.tgz
+          tar -tzf /tmp/cni-plugins.tgz >/dev/null
           for n in $(kind get nodes --name cni); do
-            docker cp /tmp/cni-plugins.tgz "$n":/tmp/cni-plugins.tgz
             docker exec "$n" mkdir -p /opt/cni/bin
-            docker exec "$n" tar -xzf /tmp/cni-plugins.tgz -C /opt/cni/bin
+            docker exec -i "$n" tar -xzf - -C /opt/cni/bin < /tmp/cni-plugins.tgz
             for plugin in bridge host-local loopback portmap; do
               docker exec "$n" test -x "/opt/cni/bin/$plugin"
             done
